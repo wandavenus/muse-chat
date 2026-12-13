@@ -121,19 +121,81 @@
                 android:paddingBottom="16dp" />
         </ScrollView>
 
-        <!-- Input bar: surface extends behind the gesture bar -->
+        <!-- Bottom bar: reply preview + input; surface extends
+             behind the gesture bar -->
         <LinearLayout
-            android:id="@+id/inputBar"
+            android:id="@+id/bottomBar"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:background="@color/surface"
             android:elevation="8dp"
+            android:orientation="vertical"
+            android:paddingBottom="14dp">
+
+            <!-- Swipe-reply quote preview, hidden until a bubble
+                 is swiped -->
+            <LinearLayout
+                android:id="@+id/replyPreview"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingStart="16dp"
+                android:paddingTop="10dp"
+                android:paddingEnd="8dp"
+                android:visibility="gone">
+
+                <View
+                    android:layout_width="3dp"
+                    android:layout_height="36dp"
+                    android:background="@color/mention" />
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="10dp"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:id="@+id/replyPreviewAuthor"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:textColor="@color/mention"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/replyPreviewSnippet"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:textColor="@color/muted"
+                        android:textSize="13sp" />
+                </LinearLayout>
+
+                <ImageButton
+                    android:id="@+id/replyCancel"
+                    android:layout_width="40dp"
+                    android:layout_height="40dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="Batal reply"
+                    android:src="@drawable/ic_close"
+                    android:tint="@color/muted" />
+            </LinearLayout>
+
+        <LinearLayout
+            android:id="@+id/inputBar"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
             android:gravity="center_vertical"
             android:orientation="horizontal"
             android:paddingStart="16dp"
             android:paddingTop="12dp"
-            android:paddingEnd="12dp"
-            android:paddingBottom="14dp">
+            android:paddingEnd="12dp">
 
             <EditText
                 android:id="@+id/messageInput"
@@ -168,6 +230,7 @@
                 app:iconPadding="0dp"
                 app:iconSize="22dp"
                 app:iconTint="@color/btn_ink" />
+        </LinearLayout>
         </LinearLayout>
     </LinearLayout>
 </FrameLayout>
