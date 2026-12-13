@@ -37,8 +37,9 @@ async () => {
     compatibility_date: "2026-12-01",
     bindings: [
       { type: "durable_object_namespace", name: "ROOMS", class_name: "ChatRoom" }
-    ],
-    migrations: { new_tag: "v1", new_sqlite_classes: ["ChatRoom"] }
+    ]
+    // No migrations on redeploy: ChatRoom (SQLite, tag v1) already
+    // exists; resending new_tag fails with error 10079.
   };
   const form = new FormData();
   form.append("metadata", new Blob([JSON.stringify(metadata)], { type: "application/json" }));
