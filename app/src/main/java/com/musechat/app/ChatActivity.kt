@@ -1,13 +1,23 @@
 package com.musechat.app
 
 import android.content.res.ColorStateList
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.Editable
+import android.text.Spannable
+import android.text.SpannableString
+import android.text.TextWatcher
+import android.text.style.ForegroundColorSpan
+import android.text.style.StyleSpan
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.PopupWindow
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -43,6 +53,7 @@ class ChatActivity : AppCompatActivity(), RelayClient.RoomListener {
     private var online: Set<String> = emptySet()
     private val shownIds = mutableSetOf<Long>()
     private var destroyed = false
+    private var mentionPopup: PopupWindow? = null
     private var reconnectDelayMs = 1_000L
     private val handler = Handler(Looper.getMainLooper())
 
@@ -78,11 +89,14 @@ class ChatActivity : AppCompatActivity(), RelayClient.RoomListener {
         findViewById<View>(R.id.roomPill).setOnClickListener { showParticipants() }
         findViewById<View>(R.id.menuButton).setOnClickListener { showParticipants() }
         findViewById<MaterialButton>(R.id.sendButton).setOnClickListener { send() }
+        input.hint = "Tulis pesan… (@ buat tag)"
+        setupMentionAutocomplete()
         connect()
     }
 
     override fun onDestroy() {
         destroyed = true
+        mentionPopup?.dismiss()
         handler.removeCallbacksAndMessages(null)
         socket?.close()
         super.onDestroy()
@@ -99,6 +113,7 @@ class ChatActivity : AppCompatActivity(), RelayClient.RoomListener {
         if (text.isEmpty()) return
         val ok = socket?.send(text) ?: false
         if (ok) {
+            mentionPopup?.dismiss()
             input.text.clear()
         } else {
             toast("Belum tersambung, coba lagi bentar")
@@ -172,6 +187,188 @@ class ChatActivity : AppCompatActivity(), RelayClient.RoomListener {
             names.isEmpty() -> "${participants.size} peserta · ga ada yang online"
             else -> "online: $names"
         }
+    }
+
+    // -- @tag autocomplete + highlight --
+    // "@Nama" wakes only that participant's agent; untagged wakes
+    // everyone. The relay treats tags as plain text; bridges filter.
+
+    private val mentionQueryRegex = Regex("""(?:^|\s)@([A-Za-z0-9_-]*)$""")
+    private val mentionRegex = Regex("""(?<![A-Za-z0-9_.-])@([A-Za-z0-9_-]+)""")
+
+    private fun setupMentionAutocomplete() {
+        input.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(
+                s: CharSequence?, start: Int, count: Int, after: Int,
+            ) = Unit
+
+            override fun onTextChanged(
+                s: CharSequence?, start: Int, before: Int, count: Int,
+            ) = Unit
+
+            override fun afterTextChanged(s: Editable?) {
+                updateMentionPopup()
+            }
+        })
+    }
+
+    private data class MentionCandidate(
+        val insert: String,
+        val label: String,
+        val sub: String,
+        val color: Int,
+    )
+
+    private fun updateMentionPopup() {
+        if (destroyed || input.width == 0) return
+        val cursor = input.selectionStart.coerceIn(0, input.text.length)
+        val before = input.text.substring(0, cursor)
+        val match = mentionQueryRegex.find(before)
+        if (match == null) {
+            mentionPopup?.dismiss()
+            return
+        }
+        val query = match.groupValues[1].lowercase()
+        val candidates = mutableListOf<MentionCandidate>()
+        for (p in participants) {
+            if (p.id == you?.id) continue
+            if (query.isEmpty() || p.name.lowercase().contains(query)) {
+                val kind = if (p.kind == "agent") "agent" else "manusia"
+                val presence = if (online.contains(p.id)) "online" else "offline"
+                candidates += MentionCandidate(
+                    insert = p.name,
+                    label = "@${p.name}",
+                    sub = "$kind · $presence",
+                    color = p.color,
+                )
+            }
+        }
+        if ("all".startsWith(query) || "semua".startsWith(query)) {
+            candidates += MentionCandidate(
+                insert = "all",
+                label = "@all",
+                sub = "semua peserta",
+                color = ContextCompat.getColor(this, R.color.accent),
+            )
+        }
+        if (candidates.isEmpty()) {
+            mentionPopup?.dismiss()
+            return
+        }
+        val atIndex = before.lastIndexOf('@')
+        val list = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                cornerRadius = dp(16).toFloat()
+                setColor(ContextCompat.getColor(this@ChatActivity, R.color.surface))
+                setStroke(
+                    dp(1),
+                    ContextCompat.getColor(this@ChatActivity, R.color.line),
+                )
+            }
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+        }
+        for (candidate in candidates) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    input.text.replace(
+                        atIndex, cursor, "@${candidate.insert} ",
+                    )
+                    input.setSelection(
+                        atIndex + candidate.insert.length + 2,
+                    )
+                    mentionPopup?.dismiss()
+                }
+            }
+            val avatar = TextView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(32), dp(32))
+                    .apply { marginEnd = dp(10) }
+                background = ContextCompat.getDrawable(
+                    this@ChatActivity, R.drawable.avatar_md,
+                )
+                backgroundTintList = ColorStateList.valueOf(candidate.color)
+                gravity = Gravity.CENTER
+                text = candidate.insert.firstOrNull()?.uppercase() ?: "?"
+                setTextColor(
+                    ContextCompat.getColor(this@ChatActivity, R.color.white),
+                )
+                textSize = 14f
+                ResourcesCompat.getFont(this@ChatActivity, R.font.fraunces)
+                    ?.let { typeface = it }
+            }
+            row.addView(avatar)
+            val texts = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            texts.addView(TextView(this).apply {
+                text = candidate.label
+                textSize = 15f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(
+                    ContextCompat.getColor(this@ChatActivity, R.color.ink),
+                )
+            })
+            texts.addView(TextView(this).apply {
+                text = candidate.sub
+                textSize = 11f
+                setTextColor(
+                    ContextCompat.getColor(this@ChatActivity, R.color.muted),
+                )
+            })
+            row.addView(texts)
+            list.addView(row)
+        }
+        val width = input.width
+        list.measure(
+            View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+        )
+        val yOff = -(list.measuredHeight + dp(8))
+        val popup = mentionPopup
+        if (popup != null && popup.isShowing) {
+            popup.contentView = list
+            popup.update(input, 0, yOff, width, list.measuredHeight)
+        } else {
+            mentionPopup = PopupWindow(
+                list,
+                width,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                false,
+            ).apply {
+                elevation = dp(8).toFloat()
+                isOutsideTouchable = true
+                showAsDropDown(input, 0, yOff)
+            }
+        }
+    }
+
+    private fun highlighted(text: String, mine: Boolean): CharSequence {
+        val known = participants.map { it.name.lowercase() }.toSet() +
+            setOf("all", "semua", "everyone")
+        val spannable = SpannableString(text)
+        val color = ContextCompat.getColor(
+            this,
+            if (mine) R.color.mention_on_mine else R.color.mention,
+        )
+        for (match in mentionRegex.findAll(text)) {
+            if (match.groupValues[1].lowercase() !in known) continue
+            spannable.setSpan(
+                ForegroundColorSpan(color),
+                match.range.first, match.range.last + 1,
+                Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
+            )
+            spannable.setSpan(
+                StyleSpan(Typeface.BOLD),
+                match.range.first, match.range.last + 1,
+                Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
+            )
+        }
+        return spannable
     }
 
     private fun showParticipants() {
@@ -250,7 +447,7 @@ class ChatActivity : AppCompatActivity(), RelayClient.RoomListener {
             bubble.addView(author)
         }
         val body = TextView(this).apply {
-            text = message.text
+            text = highlighted(message.text, mine)
             textSize = 15f
             maxWidth = maxBubbleWidth
             setTextColor(
