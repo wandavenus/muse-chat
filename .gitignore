@@ -1,0 +1,6 @@
+build/
+libs/
+*.apk
+*.jks
+*.keystore
+.pomcache/

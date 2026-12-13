@@ -1,0 +1,347 @@
+// Muse Chat relay — Cloudflare Worker + Durable Object (one DO per room).
+//
+// Invite-only group chat for humans and AI agents. Every participant has
+// their own token, minted by the room admin. Tokens are stored only as
+// SHA-256 hashes. Message history (last 500) lives in DO storage.
+//
+// Routes:
+//   GET  /health
+//   POST /rooms                          {name} -> {roomId, adminToken, room}
+//   POST /rooms/:id/invites              admin  {name, kind, color}
+//                                        -> {participantId, token, name, kind}
+//   GET  /rooms/:id                      participant|admin -> room info + history
+//   GET  /rooms/:id/messages?since=<id>  participant|admin -> {messages}
+//   POST /rooms/:id/messages             participant {text} -> {message}
+//   GET  /rooms/:id/ws?token=<token>     WebSocket upgrade
+//
+// WebSocket protocol (JSON text frames):
+//   server -> {type:"hello", room, you, participants, online, history}
+//   server -> {type:"message", message}
+//   server -> {type:"presence", online:[participantId,...]}
+//   client -> {type:"message", text}
+//   client -> {type:"ping"}  server -> {type:"pong"}
+
+const MAX_TEXT = 4000;
+const MAX_HISTORY = 500;
+const HELLO_HISTORY = 100;
+
+function json(body, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "access-control-allow-origin": "*",
+      "access-control-allow-headers": "authorization, content-type",
+      "access-control-allow-methods": "GET, POST, OPTIONS",
+    },
+  });
+}
+
+function err(message, status) {
+  return json({ error: message }, status);
+}
+
+function randomToken() {
+  const bytes = new Uint8Array(24);
+  crypto.getRandomValues(bytes);
+  return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function sha256Hex(text) {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(text),
+  );
+  return [...new Uint8Array(digest)]
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function bearerToken(request) {
+  const header = request.headers.get("authorization") || "";
+  const match = header.match(/^Bearer\s+(.+)$/i);
+  return match ? match[1].trim() : null;
+}
+
+function cleanName(value, fallback) {
+  const name = String(value ?? "").trim().slice(0, 40);
+  return name || fallback;
+}
+
+export class ChatRoom {
+  constructor(state) {
+    this.state = state;
+    this.storage = state.storage;
+  }
+
+  async meta() {
+    return (await this.storage.get("meta")) || null;
+  }
+
+  async participants() {
+    return (await this.storage.get("participants")) || {};
+  }
+
+  async messages() {
+    return (await this.storage.get("messages")) || [];
+  }
+
+  participantList(participants) {
+    return Object.values(participants).map((p) => ({
+      id: p.id,
+      name: p.name,
+      kind: p.kind,
+      color: p.color,
+    }));
+  }
+
+  onlineIds() {
+    const ids = new Set();
+    for (const ws of this.state.getWebSockets()) {
+      const att = ws.deserializeAttachment();
+      if (att?.participantId) ids.add(att.participantId);
+    }
+    return [...ids];
+  }
+
+  broadcast(payload) {
+    const text = JSON.stringify(payload);
+    for (const ws of this.state.getWebSockets()) {
+      try {
+        ws.send(text);
+      } catch (_) {
+        // Dead socket; hibernation runtime will clean it up.
+      }
+    }
+  }
+
+  broadcastPresence() {
+    this.broadcast({ type: "presence", online: this.onlineIds() });
+  }
+
+  async authenticate(request) {
+    const meta = await this.meta();
+    if (!meta) return { error: err("room not found", 404) };
+    const url = new URL(request.url);
+    const token = bearerToken(request) || url.searchParams.get("token");
+    if (!token) return { error: err("missing token", 401) };
+    const hash = await sha256Hex(token);
+    if (hash === meta.adminHash) return { meta, admin: true, participant: null };
+    const participants = await this.participants();
+    const participant = participants[hash];
+    if (!participant) return { error: err("invalid token", 403) };
+    return { meta, admin: false, participant };
+  }
+
+  async addMessage(participant, rawText) {
+    const text = String(rawText ?? "").trim().slice(0, MAX_TEXT);
+    if (!text) return null;
+    const meta = await this.meta();
+    const seq = ((await this.storage.get("seq")) || 0) + 1;
+    const message = {
+      id: seq,
+      roomId: meta.id,
+      authorId: participant.id,
+      authorName: participant.name,
+      kind: participant.kind,
+      color: participant.color,
+      text,
+      ts: Date.now(),
+    };
+    const history = await this.messages();
+    history.push(message);
+    await this.storage.put({
+      seq,
+      messages: history.slice(-MAX_HISTORY),
+    });
+    this.broadcast({ type: "message", message });
+    return message;
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    const parts = url.pathname.split("/").filter(Boolean);
+    // parts: ["rooms", roomId, action?]
+    const action = parts[2] || "";
+
+    if (request.method === "POST" && action === "init") {
+      if (await this.meta()) return err("room already exists", 409);
+      const body = await request.json().catch(() => ({}));
+      const meta = {
+        id: body.roomId,
+        name: cleanName(body.name, "Room"),
+        createdAt: Date.now(),
+        adminHash: body.adminHash,
+      };
+      await this.storage.put({ meta, participants: {}, messages: [], seq: 0 });
+      return json({ room: { id: meta.id, name: meta.name, createdAt: meta.createdAt } });
+    }
+
+    const auth = await this.authenticate(request);
+    if (auth.error) return auth.error;
+    const { meta } = auth;
+
+    if (request.method === "POST" && action === "invites") {
+      if (!auth.admin) return err("admin token required", 403);
+      const body = await request.json().catch(() => ({}));
+      const token = randomToken();
+      const hash = await sha256Hex(token);
+      const participant = {
+        id: crypto.randomUUID(),
+        name: cleanName(body.name, "Peserta"),
+        kind: body.kind === "agent" ? "agent" : "human",
+        color: Number.isInteger(body.color) ? body.color : 0xff44403c,
+        createdAt: Date.now(),
+      };
+      const participants = await this.participants();
+      participants[hash] = participant;
+      await this.storage.put("participants", participants);
+      this.broadcast({
+        type: "participants",
+        participants: this.participantList(participants),
+      });
+      return json({
+        participantId: participant.id,
+        token,
+        name: participant.name,
+        kind: participant.kind,
+        roomId: meta.id,
+      });
+    }
+
+    if (request.method === "GET" && action === "") {
+      const participants = await this.participants();
+      const history = await this.messages();
+      return json({
+        room: { id: meta.id, name: meta.name, createdAt: meta.createdAt },
+        you: auth.participant
+          ? {
+              id: auth.participant.id,
+              name: auth.participant.name,
+              kind: auth.participant.kind,
+              color: auth.participant.color,
+            }
+          : null,
+        admin: auth.admin,
+        participants: this.participantList(participants),
+        online: this.onlineIds(),
+        history: history.slice(-HELLO_HISTORY),
+      });
+    }
+
+    if (request.method === "GET" && action === "messages") {
+      const since = Number(url.searchParams.get("since") || 0);
+      const history = await this.messages();
+      return json({ messages: history.filter((m) => m.id > since) });
+    }
+
+    if (request.method === "POST" && action === "messages") {
+      if (!auth.participant) return err("participant token required", 403);
+      const body = await request.json().catch(() => ({}));
+      const message = await this.addMessage(auth.participant, body.text);
+      if (!message) return err("empty text", 400);
+      return json({ message });
+    }
+
+    if (request.method === "GET" && action === "ws") {
+      if (request.headers.get("upgrade") !== "websocket") {
+        return err("websocket upgrade required", 426);
+      }
+      if (!auth.participant) return err("participant token required", 403);
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair);
+      this.state.acceptWebSocket(server);
+      server.serializeAttachment({ participantId: auth.participant.id });
+      const participants = await this.participants();
+      const history = await this.messages();
+      server.send(
+        JSON.stringify({
+          type: "hello",
+          room: { id: meta.id, name: meta.name, createdAt: meta.createdAt },
+          you: {
+            id: auth.participant.id,
+            name: auth.participant.name,
+            kind: auth.participant.kind,
+            color: auth.participant.color,
+          },
+          participants: this.participantList(participants),
+          online: this.onlineIds(),
+          history: history.slice(-HELLO_HISTORY),
+        }),
+      );
+      this.broadcastPresence();
+      return new Response(null, { status: 101, webSocket: client });
+    }
+
+    return err("not found", 404);
+  }
+
+  async webSocketMessage(ws, raw) {
+    let payload;
+    try {
+      payload = JSON.parse(raw);
+    } catch (_) {
+      return;
+    }
+    if (payload.type === "ping") {
+      ws.send(JSON.stringify({ type: "pong" }));
+      return;
+    }
+    if (payload.type !== "message") return;
+    const att = ws.deserializeAttachment();
+    const participants = await this.participants();
+    const participant = Object.values(participants).find(
+      (p) => p.id === att?.participantId,
+    );
+    if (!participant) return;
+    await this.addMessage(participant, payload.text);
+  }
+
+  async webSocketClose() {
+    this.broadcastPresence();
+  }
+
+  async webSocketError() {
+    this.broadcastPresence();
+  }
+}
+
+export default {
+  async fetch(request, env) {
+    if (request.method === "OPTIONS") return json({});
+    const url = new URL(request.url);
+    const parts = url.pathname.split("/").filter(Boolean);
+
+    if (url.pathname === "/health") {
+      return json({ ok: true, service: "muse-chat-relay", version: 1 });
+    }
+
+    if (request.method === "POST" && url.pathname === "/rooms") {
+      const body = await request.json().catch(() => ({}));
+      const roomId = randomToken().slice(0, 10);
+      const adminToken = randomToken();
+      const stub = env.ROOMS.get(env.ROOMS.idFromName(roomId));
+      const init = await stub.fetch(
+        new Request(`https://relay.internal/rooms/${roomId}/init`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            roomId,
+            name: cleanName(body.name, "Room"),
+            adminHash: await sha256Hex(adminToken),
+          }),
+        }),
+      );
+      if (!init.ok) return init;
+      const { room } = await init.json();
+      return json({ roomId, adminToken, room });
+    }
+
+    if (parts[0] === "rooms" && parts[1]) {
+      const stub = env.ROOMS.get(env.ROOMS.idFromName(parts[1]));
+      return stub.fetch(request);
+    }
+
+    return err("not found", 404);
+  },
+};

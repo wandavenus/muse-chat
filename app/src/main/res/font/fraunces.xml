@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Fraunces static instances (OFL), SemiBold opsz 72, Bold opsz 24 (avatar initials at mockup auto-opsz), SOFT 0 WONK 1, instanced from variable source in fonts-src/. No fontVariationSettings: variable defaults (wght 900, opsz 9) rendered far from the mockup. -->
+<font-family xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+    <font
+        app:font="@font/fraunces_semibold"
+        android:font="@font/fraunces_semibold"
+        app:fontStyle="normal"
+        android:fontStyle="normal"
+        app:fontWeight="600"
+        android:fontWeight="600" />
+    <font
+        app:font="@font/fraunces_bold"
+        android:font="@font/fraunces_bold"
+        app:fontStyle="normal"
+        android:fontStyle="normal"
+        app:fontWeight="700"
+        android:fontWeight="700" />
+</font-family>

@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Grafit palette (light), exact values from the approved UI preview. -->
+    <color name="paper">#F5F5F4</color>
+    <color name="surface">#FFFFFF</color>
+    <color name="ink">#1C1917</color>
+    <color name="ink_soft">#57534E</color>
+    <color name="muted">#857F7A</color>
+    <color name="line">#E7E5E4</color>
+    <color name="chip">#EEEEEC</color>
+    <color name="btn">#1C1917</color>
+    <color name="btn_ink">#FAFAF9</color>
+    <color name="accent">#44403C</color>
+    <color name="green">#22C55E</color>
+    <color name="danger">#DC2626</color>
+    <color name="white">#FFFFFF</color>
+    <color name="mark_dark">#292524</color>
+    <color name="mark_mid">#78716C</color>
+    <color name="mark_light">#A8A29E</color>
+    <color name="launcher_bg">#1C1917</color>
+</resources>

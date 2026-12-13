@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Libre Franklin static instances (OFL), instanced from variable source in fonts-src/. -->
+<font-family xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+    <font
+        app:font="@font/libre_franklin_regular"
+        android:font="@font/libre_franklin_regular"
+        app:fontStyle="normal"
+        android:fontStyle="normal"
+        app:fontWeight="400"
+        android:fontWeight="400" />
+    <font
+        app:font="@font/libre_franklin_medium"
+        android:font="@font/libre_franklin_medium"
+        app:fontStyle="normal"
+        android:fontStyle="normal"
+        app:fontWeight="500"
+        android:fontWeight="500" />
+    <font
+        app:font="@font/libre_franklin_semibold"
+        android:font="@font/libre_franklin_semibold"
+        app:fontStyle="normal"
+        android:fontStyle="normal"
+        app:fontWeight="600"
+        android:fontWeight="600" />
+    <font
+        app:font="@font/libre_franklin_bold"
+        android:font="@font/libre_franklin_bold"
+        app:fontStyle="normal"
+        android:fontStyle="normal"
+        app:fontWeight="700"
+        android:fontWeight="700" />
+</font-family>
