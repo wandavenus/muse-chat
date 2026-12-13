@@ -8,10 +8,13 @@ roomId + roomName). A Muse hook polls that inbox and wakes an agent,
 which reads the new messages and replies with `send` below. No canned
 replies: this script only transports messages.
 
-Tag rule: a message containing @tags only wakes the tagged
-participant(s) -- if it has @tags and none of them is @Dudul (or
-@all/@semua), it is NOT written to the inbox. Untagged messages
-wake everyone, as before.
+Tag/reply rule: a message containing @tags only wakes the tagged
+participant(s), and a swipe-reply (replyTo) only wakes the quoted
+author; both together wake the union. If a message is addressed
+(tags and/or replyTo) but not to Dudul, it is NOT written to the
+inbox. Plain messages (no tag, no reply) wake everyone, as before.
+Inbox lines carry replyTo {id, authorId, authorName, snippet} so
+the agent sees what was quoted.
 
 Config: ~/workspace/muse-chat-secrets.json (mode 600), shape:
   {relay, roomId, participants: {Dudul: {participantId, token}, ...},
@@ -194,6 +197,31 @@ def should_wake(text, my_name=MY_NAME):
     return my_name.lower() in tags
 
 
+def should_wake_message(message, my_id=None, my_name=MY_NAME):
+    """Wake rule for a full message: reply ∪ tags.
+
+    - @all/@semua/@everyone or @<me> in text -> wake.
+    - replyTo quoting me (authorId match, name as fallback) -> wake.
+    - Addressed to others only (tags and/or replyTo, none mine)
+      -> do not wake.
+    - Plain message (no tag, no reply) -> wake everyone.
+    """
+    tags = parse_tags(message.get("text", ""))
+    if WAKE_ALL_TAGS.intersection(tags):
+        return True
+    if my_name.lower() in tags:
+        return True
+    reply_to = message.get("replyTo") or None
+    if reply_to:
+        if my_id and reply_to.get("authorId") == my_id:
+            return True
+        if (reply_to.get("authorName") or "").lower() == my_name.lower():
+            return True
+    if tags or reply_to:
+        return False
+    return True
+
+
 _inbox_lock = threading.Lock()
 
 
@@ -262,11 +290,14 @@ def run_room(room, seen, seen_lock):
                         if key in seen:
                             continue
                         seen.add(key)
-                    if not should_wake(m.get("text", "")):
+                    if not should_wake_message(m, my_id=my_id):
+                        reply_to = m.get("replyTo") or {}
                         log(
                             f"skip room {room_id} from "
                             f"{m['authorName']}: tagged "
-                            f"{parse_tags(m.get('text', ''))}, not Dudul"
+                            f"{parse_tags(m.get('text', ''))} "
+                            f"replyTo={reply_to.get('authorName')}, "
+                            f"not Dudul"
                         )
                         continue
                     m = dict(m)
