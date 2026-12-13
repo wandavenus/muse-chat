@@ -582,7 +582,9 @@ class ChatActivity : AppCompatActivity(), RelayClient.RoomListener {
             val quote = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 background = ContextCompat.getDrawable(
-                    this@ChatActivity, R.drawable.quote_bg,
+                    this@ChatActivity,
+                    if (mine) R.drawable.quote_bg_mine
+                    else R.drawable.quote_bg,
                 )
                 setPadding(dp(8), dp(6), dp(10), dp(6))
                 layoutParams = LinearLayout.LayoutParams(
@@ -618,13 +620,14 @@ class ChatActivity : AppCompatActivity(), RelayClient.RoomListener {
             quoteTexts.addView(TextView(this).apply {
                 text = quoted.snippet.replace('\n', ' ')
                 textSize = 12f
+                setLineSpacing(0f, 1.15f)
                 maxLines = 2
                 ellipsize = android.text.TextUtils.TruncateAt.END
                 maxWidth = maxBubbleWidth - dp(40)
                 setTextColor(
                     ContextCompat.getColor(
                         this@ChatActivity,
-                        if (mine) R.color.btn_ink else R.color.muted,
+                        if (mine) R.color.bubble_mine_muted else R.color.muted,
                     ),
                 )
                 alpha = 0.85f
@@ -635,11 +638,12 @@ class ChatActivity : AppCompatActivity(), RelayClient.RoomListener {
         val body = TextView(this).apply {
             text = highlighted(message.text, mine)
             textSize = 15f
+            setLineSpacing(0f, 1.2f)
             maxWidth = maxBubbleWidth
             setTextColor(
                 ContextCompat.getColor(
                     this@ChatActivity,
-                    if (mine) R.color.btn_ink else R.color.ink,
+                    if (mine) R.color.bubble_mine_ink else R.color.ink,
                 ),
             )
             ResourcesCompat.getFont(this@ChatActivity, R.font.libre_franklin)
@@ -654,7 +658,7 @@ class ChatActivity : AppCompatActivity(), RelayClient.RoomListener {
             setTextColor(
                 ContextCompat.getColor(
                     this@ChatActivity,
-                    if (mine) R.color.btn_ink else R.color.muted,
+                    if (mine) R.color.bubble_mine_muted else R.color.muted,
                 ),
             )
             alpha = 0.75f
