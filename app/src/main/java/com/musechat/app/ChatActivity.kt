@@ -13,7 +13,9 @@ import android.text.TextWatcher
 import android.text.style.ForegroundColorSpan
 import android.text.style.StyleSpan
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -29,6 +31,7 @@ import com.google.android.material.button.MaterialButton
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
 
 /**
  * One room: live WebSocket to the relay, message bubbles, presence.
@@ -46,6 +49,10 @@ class ChatActivity : AppCompatActivity(), RelayClient.RoomListener {
     private lateinit var messageScroll: ScrollView
     private lateinit var input: EditText
     private lateinit var statusView: TextView
+    private lateinit var replyPreview: View
+    private lateinit var replyPreviewAuthor: TextView
+    private lateinit var replyPreviewSnippet: TextView
+    private var replyTarget: ReplyTo? = null
 
     private var socket: RelayClient.RoomSocket? = null
     private var you: Participant? = null
@@ -63,7 +70,7 @@ class ChatActivity : AppCompatActivity(), RelayClient.RoomListener {
         enableEdgeToEdge(
             findViewById(R.id.root),
             findViewById(R.id.topBar),
-            findViewById(R.id.inputBar),
+            findViewById(R.id.bottomBar),
         )
         val roomId = intent.getStringExtra(EXTRA_ROOM_ID).orEmpty()
         val relay = intent.getStringExtra(EXTRA_RELAY) ?: DEFAULT_RELAY
@@ -79,6 +86,12 @@ class ChatActivity : AppCompatActivity(), RelayClient.RoomListener {
         messageScroll = findViewById(R.id.messageScroll)
         input = findViewById(R.id.messageInput)
         statusView = findViewById(R.id.roomStatus)
+        replyPreview = findViewById(R.id.replyPreview)
+        replyPreviewAuthor = findViewById(R.id.replyPreviewAuthor)
+        replyPreviewSnippet = findViewById(R.id.replyPreviewSnippet)
+        findViewById<View>(R.id.replyCancel).setOnClickListener {
+            clearReply()
+        }
 
         val avatar = findViewById<TextView>(R.id.roomAvatar)
         avatar.text = room.initial()
@@ -89,7 +102,7 @@ class ChatActivity : AppCompatActivity(), RelayClient.RoomListener {
         findViewById<View>(R.id.roomPill).setOnClickListener { showParticipants() }
         findViewById<View>(R.id.menuButton).setOnClickListener { showParticipants() }
         findViewById<MaterialButton>(R.id.sendButton).setOnClickListener { send() }
-        input.hint = "Tulis pesan… (@ buat tag)"
+        input.hint = "Tulis pesan… (@ tag, geser bubble buat reply)"
         setupMentionAutocomplete()
         connect()
     }
@@ -111,12 +124,83 @@ class ChatActivity : AppCompatActivity(), RelayClient.RoomListener {
     private fun send() {
         val text = input.text.toString().trim()
         if (text.isEmpty()) return
-        val ok = socket?.send(text) ?: false
+        val ok = socket?.send(text, replyTarget) ?: false
         if (ok) {
             mentionPopup?.dismiss()
             input.text.clear()
+            clearReply()
         } else {
             toast("Belum tersambung, coba lagi bentar")
+        }
+    }
+
+    // -- Swipe-reply --
+    // Swiping a bubble right quotes it above the input. Wake rule
+    // mirrors @tags: a reply wakes only the quoted author (plus
+    // anyone @tagged in the text); plain messages wake everyone.
+
+    private fun setReply(message: ChatMessage) {
+        replyTarget = ReplyTo(
+            id = message.id,
+            authorId = message.authorId,
+            authorName = message.authorName,
+            snippet = message.text.take(200),
+        )
+        replyPreviewAuthor.text = "Balas ${message.authorName}"
+        replyPreviewSnippet.text = message.text.replace('\n', ' ')
+        replyPreview.visibility = View.VISIBLE
+        input.requestFocus()
+    }
+
+    private fun clearReply() {
+        replyTarget = null
+        replyPreview.visibility = View.GONE
+    }
+
+    private fun attachSwipeReply(row: View, bubble: View, message: ChatMessage) {
+        val slop = ViewConfiguration.get(this).scaledTouchSlop
+        val trigger = dp(56)
+        val maxDrag = dp(80).toFloat()
+        var downX = 0f
+        var downY = 0f
+        var dragging = false
+        row.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.rawX
+                    downY = event.rawY
+                    dragging = false
+                    false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downX
+                    val dy = event.rawY - downY
+                    if (!dragging && dx > slop && dx > abs(dy) * 1.5f) {
+                        dragging = true
+                        row.parent?.requestDisallowInterceptTouchEvent(true)
+                    }
+                    if (dragging) {
+                        bubble.translationX = dx.coerceIn(0f, maxDrag)
+                        true
+                    } else {
+                        false
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val wasDragging = dragging
+                    val dx = event.rawX - downX
+                    dragging = false
+                    bubble.animate().translationX(0f).setDuration(160).start()
+                    if (wasDragging &&
+                        event.actionMasked == MotionEvent.ACTION_UP &&
+                        dx >= trigger
+                    ) {
+                        setReply(message)
+                    }
+                    wasDragging
+                }
+                else -> false
+            }
         }
     }
 
@@ -446,6 +530,60 @@ class ChatActivity : AppCompatActivity(), RelayClient.RoomListener {
             }
             bubble.addView(author)
         }
+        message.replyTo?.let { quoted ->
+            val quote = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                background = ContextCompat.getDrawable(
+                    this@ChatActivity, R.drawable.quote_bg,
+                )
+                setPadding(dp(8), dp(6), dp(10), dp(6))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = dp(6) }
+            }
+            quote.addView(View(this).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(3), dp(32))
+                    .apply { marginEnd = dp(8) }
+                setBackgroundColor(
+                    ContextCompat.getColor(
+                        this@ChatActivity,
+                        if (mine) R.color.mention_on_mine else R.color.mention,
+                    ),
+                )
+            })
+            val quoteTexts = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            quoteTexts.addView(TextView(this).apply {
+                text = quoted.authorName
+                textSize = 11f
+                maxWidth = maxBubbleWidth - dp(40)
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(
+                    ContextCompat.getColor(
+                        this@ChatActivity,
+                        if (mine) R.color.mention_on_mine else R.color.mention,
+                    ),
+                )
+            })
+            quoteTexts.addView(TextView(this).apply {
+                text = quoted.snippet.replace('\n', ' ')
+                textSize = 12f
+                maxLines = 2
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                maxWidth = maxBubbleWidth - dp(40)
+                setTextColor(
+                    ContextCompat.getColor(
+                        this@ChatActivity,
+                        if (mine) R.color.btn_ink else R.color.muted,
+                    ),
+                )
+                alpha = 0.85f
+            })
+            quote.addView(quoteTexts)
+            bubble.addView(quote)
+        }
         val body = TextView(this).apply {
             text = highlighted(message.text, mine)
             textSize = 15f
@@ -475,6 +613,7 @@ class ChatActivity : AppCompatActivity(), RelayClient.RoomListener {
         }
         bubble.addView(time)
         row.addView(bubble)
+        attachSwipeReply(row, bubble, message)
         messageList.addView(row)
     }
 
