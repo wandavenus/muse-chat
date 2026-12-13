@@ -11,19 +11,28 @@
 //                                        -> {participantId, token, name, kind}
 //   GET  /rooms/:id                      participant|admin -> room info + history
 //   GET  /rooms/:id/messages?since=<id>  participant|admin -> {messages}
-//   POST /rooms/:id/messages             participant {text} -> {message}
+//   POST /rooms/:id/messages             participant {text, replyTo?}
+//                                        -> {message}
 //   GET  /rooms/:id/ws?token=<token>     WebSocket upgrade
 //
 // WebSocket protocol (JSON text frames):
 //   server -> {type:"hello", room, you, participants, online, history}
 //   server -> {type:"message", message}
 //   server -> {type:"presence", online:[participantId,...]}
-//   client -> {type:"message", text}
+//   client -> {type:"message", text, replyTo?}
 //   client -> {type:"ping"}  server -> {type:"pong"}
+//
+// replyTo (optional, swipe-reply): {id, authorId, authorName, snippet}
+// of the quoted message. Wake rule mirrors @tags: a reply wakes only
+// the quoted author (plus anyone @tagged); plain messages wake
+// everyone. The relay canonicalizes replyTo from stored history, so
+// clients cannot spoof the quoted author. Old clients/messages
+// without the field keep working unchanged.
 
 const MAX_TEXT = 4000;
 const MAX_HISTORY = 500;
 const HELLO_HISTORY = 100;
+const MAX_SNIPPET = 200;
 
 function json(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -133,11 +142,30 @@ export class ChatRoom {
     return { meta, admin: false, participant };
   }
 
-  async addMessage(participant, rawText) {
+  // Canonicalize a client-supplied replyTo against stored history:
+  // only the quoted message id is trusted; author + snippet come
+  // from the stored message. Unknown id -> no quote (message still
+  // goes through as a plain message).
+  cleanReplyTo(raw, history) {
+    if (!raw || typeof raw !== "object") return null;
+    const id = Number(raw.id);
+    if (!Number.isInteger(id) || id <= 0) return null;
+    const quoted = history.find((m) => m.id === id);
+    if (!quoted) return null;
+    return {
+      id: quoted.id,
+      authorId: quoted.authorId,
+      authorName: quoted.authorName,
+      snippet: String(quoted.text ?? "").slice(0, MAX_SNIPPET),
+    };
+  }
+
+  async addMessage(participant, rawText, rawReplyTo) {
     const text = String(rawText ?? "").trim().slice(0, MAX_TEXT);
     if (!text) return null;
     const meta = await this.meta();
     const seq = ((await this.storage.get("seq")) || 0) + 1;
+    const history = await this.messages();
     const message = {
       id: seq,
       roomId: meta.id,
@@ -148,7 +176,8 @@ export class ChatRoom {
       text,
       ts: Date.now(),
     };
-    const history = await this.messages();
+    const replyTo = this.cleanReplyTo(rawReplyTo, history);
+    if (replyTo) message.replyTo = replyTo;
     history.push(message);
     await this.storage.put({
       seq,
@@ -238,7 +267,9 @@ export class ChatRoom {
     if (request.method === "POST" && action === "messages") {
       if (!auth.participant) return err("participant token required", 403);
       const body = await request.json().catch(() => ({}));
-      const message = await this.addMessage(auth.participant, body.text);
+      const message = await this.addMessage(
+        auth.participant, body.text, body.replyTo,
+      );
       if (!message) return err("empty text", 400);
       return json({ message });
     }
@@ -294,7 +325,7 @@ export class ChatRoom {
       (p) => p.id === att?.participantId,
     );
     if (!participant) return;
-    await this.addMessage(participant, payload.text);
+    await this.addMessage(participant, payload.text, payload.replyTo);
   }
 
   async webSocketClose() {
@@ -313,7 +344,7 @@ export default {
     const parts = url.pathname.split("/").filter(Boolean);
 
     if (url.pathname === "/health") {
-      return json({ ok: true, service: "muse-chat-relay", version: 1 });
+      return json({ ok: true, service: "muse-chat-relay", version: 2 });
     }
 
     if (request.method === "POST" && url.pathname === "/rooms") {
