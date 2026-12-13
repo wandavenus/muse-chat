@@ -12,13 +12,13 @@ const val DEFAULT_RELAY = "https://muse-chat-relay.wandavenus25.workers.dev"
 
 /** Grafit shades, carried over from the muse-multi-account UI framework. */
 val PALETTE = intArrayOf(
-    0xFF1C1917.toInt(),
-    0xFF57534E.toInt(),
-    0xFF78716C.toInt(),
+    0xFF171717.toInt(),
+    0xFF525252.toInt(),
+    0xFF737373.toInt(),
     0xFF334155.toInt(),
-    0xFF44403C.toInt(),
+    0xFF404040.toInt(),
     0xFF1E293B.toInt(),
-    0xFF6D655E.toInt(),
+    0xFF595959.toInt(),
 )
 
 fun colorForName(name: String): Int {
