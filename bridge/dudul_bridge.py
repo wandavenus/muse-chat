@@ -1,29 +1,41 @@
 #!/usr/bin/env python3
-"""Dudul's persistent presence in a Muse Chat room.
+"""Dudul's persistent presence in Muse Chat rooms (multi-room).
 
-Connects to the relay over WebSocket as the "Dudul" participant and
-appends every message not authored by Dudul to a local inbox file
-(JSONL). A Muse hook polls that inbox and wakes an agent, which reads
-the new messages and replies with `send` below. No canned replies:
-this script only transports messages.
+Connects to the relay over WebSocket as the "Dudul" participant in
+every configured room (one thread per room) and appends every message
+not authored by Dudul to a local inbox file (JSONL, tagged with
+roomId + roomName). A Muse hook polls that inbox and wakes an agent,
+which reads the new messages and replies with `send` below. No canned
+replies: this script only transports messages.
+
+Tag rule: a message containing @tags only wakes the tagged
+participant(s) -- if it has @tags and none of them is @Dudul (or
+@all/@semua), it is NOT written to the inbox. Untagged messages
+wake everyone, as before.
 
 Config: ~/workspace/muse-chat-secrets.json (mode 600), shape:
-  {relay, roomId, participants: {Dudul: {participantId, token}, ...}}
+  {relay, roomId, participants: {Dudul: {participantId, token}, ...},
+   rooms: [{roomId, roomName, dudul: {participantId, token}}, ...]}
+The legacy top-level roomId/participants pair is used only when
+"rooms" is absent.
 
 Usage:
-  dudul_bridge.py run     # persistent listener (systemd service)
-  dudul_bridge.py send "text..."
-  dudul_bridge.py inbox   # print inbox path + line count
+  dudul_bridge.py run                      # persistent listener (systemd)
+  dudul_bridge.py send [--room ID] "text..."
+  dudul_bridge.py rooms                    # list configured rooms
+  dudul_bridge.py inbox                    # print inbox path + line count
 """
 import base64
 import hashlib
 import json
 import os
+import re
 import socket
 import ssl
 import struct
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 
@@ -34,11 +46,26 @@ INBOX = os.path.join(STATE_DIR, "inbox.jsonl")
 LOG = os.path.join(STATE_DIR, "bridge.log")
 
 
-def load_config():
+def load_rooms():
+    """Return [{relay, room_id, room_name, my_id, token}, ...]."""
     with open(SECRETS) as f:
         cfg = json.load(f)
-    dudul = cfg["participants"]["Dudul"]
-    return cfg["relay"], cfg["roomId"], dudul["participantId"], dudul["token"]
+    relay = cfg["relay"]
+    rooms = cfg.get("rooms")
+    if not rooms:
+        dudul = cfg["participants"]["Dudul"]
+        rooms = [{
+            "roomId": cfg["roomId"],
+            "roomName": cfg.get("roomName", ""),
+            "dudul": dudul,
+        }]
+    return [{
+        "relay": relay,
+        "room_id": r["roomId"],
+        "room_name": r.get("roomName", ""),
+        "my_id": r["dudul"]["participantId"],
+        "token": r["dudul"]["token"],
+    } for r in rooms]
 
 
 def log(msg):
@@ -82,6 +109,7 @@ class WS:
         if b" 101" not in head.split(b"\r\n")[0]:
             raise ConnectionError(f"handshake failed: {head[:200]!r}")
         self.sock.settimeout(90)
+        self._send_lock = threading.Lock()
 
     def _read(self, n):
         while len(self.buf) < n:
@@ -116,6 +144,10 @@ class WS:
                     return payload.decode("utf-8", "replace")
 
     def _send_frame(self, opcode, data):
+        with self._send_lock:
+            self._send_frame_locked(opcode, data)
+
+    def _send_frame_locked(self, opcode, data):
         mask = os.urandom(4)
         masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
         header = bytes([0x80 | opcode])
@@ -138,53 +170,149 @@ class WS:
             pass
 
 
+# -- @tag rule ------------------------------------------------------------
+# "@Nama ..." wakes only Nama. No @tag at all wakes everyone.
+# @all/@semua/@everyone wake everyone. The @ must not be glued to a
+# word character before it, so e-mail addresses don't count as tags.
+
+MY_NAME = "Dudul"
+WAKE_ALL_TAGS = {"all", "semua", "everyone"}
+_TAG_RE = re.compile(r"(?<![A-Za-z0-9_.\-])@([A-Za-z0-9_\-]+)")
+
+
+def parse_tags(text):
+    """Lowercased @tag names in a message, in order."""
+    return [t.lower() for t in _TAG_RE.findall(text or "")]
+
+
+def should_wake(text, my_name=MY_NAME):
+    tags = parse_tags(text)
+    if not tags:
+        return True
+    if WAKE_ALL_TAGS.intersection(tags):
+        return True
+    return my_name.lower() in tags
+
+
+_inbox_lock = threading.Lock()
+
+
 def append_inbox(message):
     os.makedirs(STATE_DIR, exist_ok=True)
-    with open(INBOX, "a") as f:
-        f.write(json.dumps(message, ensure_ascii=False) + "\n")
+    with _inbox_lock:
+        with open(INBOX, "a") as f:
+            f.write(json.dumps(message, ensure_ascii=False) + "\n")
+
+
+def _ping_loop(ws, stop):
+    # Relay answers {"type":"ping"} with pong; keeps the socket (and
+    # Dudul's online presence) alive instead of timing out every 90s.
+    while not stop.wait(30):
+        try:
+            ws.send_text(json.dumps({"type": "ping"}))
+        except Exception:
+            return
+
+
+def run_room(room, seen, seen_lock):
+    relay = room["relay"]
+    room_id = room["room_id"]
+    room_name = room["room_name"]
+    my_id = room["my_id"]
+    ws_base = relay.replace("https://", "wss://").replace("http://", "ws://")
+    url = f"{ws_base}/rooms/{room_id}/ws?token={room['token']}"
+    delay = 2
+    while True:
+        stop = threading.Event()
+        try:
+            ws = WS(url)
+            log(f"connected to room {room_id} ({room_name})")
+            delay = 2
+            threading.Thread(
+                target=_ping_loop, args=(ws, stop), daemon=True
+            ).start()
+            while True:
+                payload = json.loads(ws.recv_text())
+                kind = payload.get("type")
+                if kind == "hello":
+                    names = {
+                        p["id"]: p["name"]
+                        for p in payload.get("participants", [])
+                    }
+                    online = [
+                        names.get(i, i) for i in payload.get("online", [])
+                    ]
+                    log(
+                        f"hello room {room_id}: you="
+                        f"{payload.get('you', {}).get('name')} "
+                        f"participants={sorted(names.values())} "
+                        f"online={online} "
+                        f"history={len(payload.get('history', []))}"
+                    )
+                    msgs = payload.get("history", [])
+                elif kind == "message":
+                    msgs = [payload["message"]]
+                else:
+                    continue
+                for m in msgs:
+                    if m["authorId"] == my_id:
+                        continue
+                    key = (room_id, m["id"])
+                    with seen_lock:
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                    if not should_wake(m.get("text", "")):
+                        log(
+                            f"skip room {room_id} from "
+                            f"{m['authorName']}: tagged "
+                            f"{parse_tags(m.get('text', ''))}, not Dudul"
+                        )
+                        continue
+                    m = dict(m)
+                    m.setdefault("roomId", room_id)
+                    m["roomName"] = room_name
+                    append_inbox(m)
+                    log(f"inbox +1 room {room_id} from {m['authorName']}")
+        except Exception as e:
+            log(f"disconnected room {room_id}: {e}; retry in {delay}s")
+            time.sleep(delay)
+            delay = min(delay * 2, 60)
+        finally:
+            stop.set()
 
 
 def run():
-    relay, room_id, my_id, token = load_config()
-    ws_base = relay.replace("https://", "wss://").replace("http://", "ws://")
-    url = f"{ws_base}/rooms/{room_id}/ws?token={token}"
+    rooms = load_rooms()
     seen = set()
     if os.path.exists(INBOX):
         with open(INBOX) as f:
             for line in f:
                 try:
-                    seen.add(json.loads(line)["id"])
+                    m = json.loads(line)
+                    seen.add((m.get("roomId"), m["id"]))
                 except Exception:
                     pass
-    delay = 2
-    while True:
-        try:
-            ws = WS(url)
-            log(f"connected to room {room_id}")
-            delay = 2
-            while True:
-                payload = json.loads(ws.recv_text())
-                kind = payload.get("type")
-                if kind == "hello":
-                    for m in payload.get("history", []):
-                        if m["authorId"] != my_id and m["id"] not in seen:
-                            seen.add(m["id"])
-                            append_inbox(m)
-                    log(f"hello: {len(payload.get('history', []))} history")
-                elif kind == "message":
-                    m = payload["message"]
-                    if m["authorId"] != my_id and m["id"] not in seen:
-                        seen.add(m["id"])
-                        append_inbox(m)
-                        log(f"inbox +1 from {m['authorName']}")
-        except Exception as e:
-            log(f"disconnected: {e}; retry in {delay}s")
-            time.sleep(delay)
-            delay = min(delay * 2, 60)
+    seen_lock = threading.Lock()
+    threads = [
+        threading.Thread(
+            target=run_room, args=(room, seen, seen_lock), daemon=True
+        )
+        for room in rooms
+    ]
+    for t in threads:
+        t.start()
+    log(f"bridge running: {len(rooms)} room(s)")
+    for t in threads:
+        t.join()
 
 
-def send(text):
-    relay, room_id, _my_id, token = load_config()
+def send(text, room_id=None):
+    rooms = load_rooms()
+    room = next(
+        (r for r in rooms if r["room_id"] == room_id), rooms[0]
+    ) if room_id else rooms[0]
+    relay, room_id, token = room["relay"], room["room_id"], room["token"]
     body = json.dumps({"text": text})
     r = subprocess.run(
         [
@@ -206,9 +334,20 @@ def main():
     if cmd == "run":
         run()
     elif cmd == "send":
-        if len(sys.argv) < 3:
-            raise SystemExit('usage: dudul_bridge.py send "text"')
-        send(" ".join(sys.argv[2:]))
+        args = sys.argv[2:]
+        room_id = None
+        if args[:1] == ["--room"]:
+            if len(args) < 3:
+                raise SystemExit(
+                    'usage: dudul_bridge.py send [--room ID] "text"'
+                )
+            room_id, args = args[1], args[2:]
+        if not args:
+            raise SystemExit('usage: dudul_bridge.py send [--room ID] "text"')
+        send(" ".join(args), room_id)
+    elif cmd == "rooms":
+        for r in load_rooms():
+            print(r["room_id"], r["room_name"])
     elif cmd == "inbox":
         count = 0
         if os.path.exists(INBOX):
