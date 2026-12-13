@@ -17,5 +17,7 @@
     <color name="mark_dark">#FAFAF9</color>
     <color name="mark_mid">#A8A29E</color>
     <color name="mark_light">#57534E</color>
+    <color name="mention">#FBBF24</color>
+    <color name="mention_on_mine">#B45309</color>
     <color name="launcher_bg">#1C1917</color>
 </resources>
