@@ -13,6 +13,7 @@ import android.text.TextWatcher
 import android.text.style.ForegroundColorSpan
 import android.text.style.StyleSpan
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -102,7 +103,7 @@ class ChatActivity : AppCompatActivity(), RelayClient.RoomListener {
         findViewById<View>(R.id.roomPill).setOnClickListener { showParticipants() }
         findViewById<View>(R.id.menuButton).setOnClickListener { showParticipants() }
         findViewById<MaterialButton>(R.id.sendButton).setOnClickListener { send() }
-        input.hint = "Tulis pesan… (@ tag, geser bubble buat reply)"
+        input.hint = "Tulis pesan… (@ buat tag)"
         setupMentionAutocomplete()
         connect()
     }
@@ -157,30 +158,73 @@ class ChatActivity : AppCompatActivity(), RelayClient.RoomListener {
         replyPreview.visibility = View.GONE
     }
 
-    private fun attachSwipeReply(row: View, bubble: View, message: ChatMessage) {
+    private fun attachSwipeReply(
+        row: View,
+        bubble: View,
+        replyIcon: View,
+        message: ChatMessage,
+    ) {
+        // v1.2 bug: the row was not clickable and the listener
+        // returned false on ACTION_DOWN, so the row never became
+        // the touch target and the parent ScrollView took the whole
+        // gesture stream; ACTION_MOVE never reached this listener.
+        // Fix: make the row clickable + long-clickable so its
+        // onTouchEvent consumes ACTION_DOWN (listener still sees
+        // every event first). Vertical drags are then intercepted
+        // by the ScrollView as usual (ACTION_CANCEL here), while a
+        // horizontal-dominant drag claims the stream via
+        // requestDisallowInterceptTouchEvent. Long-press is the
+        // fallback when a swipe fights MIUI edge gestures.
         val slop = ViewConfiguration.get(this).scaledTouchSlop
         val trigger = dp(56)
         val maxDrag = dp(80).toFloat()
         var downX = 0f
         var downY = 0f
         var dragging = false
+        var buzzed = false
+        row.isClickable = true
+        row.isLongClickable = true
+        row.setOnLongClickListener {
+            if (dragging) {
+                false
+            } else {
+                row.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                setReply(message)
+                true
+            }
+        }
         row.setOnTouchListener { _, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downX = event.rawX
                     downY = event.rawY
                     dragging = false
+                    buzzed = false
+                    // Let onTouchEvent consume it (clickable row):
+                    // that is what makes the row the touch target
+                    // and starts the long-press timer.
                     false
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = event.rawX - downX
                     val dy = event.rawY - downY
-                    if (!dragging && dx > slop && dx > abs(dy) * 1.5f) {
+                    if (!dragging && dx > slop && dx > abs(dy)) {
                         dragging = true
+                        row.cancelLongPress()
+                        row.isPressed = false
                         row.parent?.requestDisallowInterceptTouchEvent(true)
                     }
                     if (dragging) {
-                        bubble.translationX = dx.coerceIn(0f, maxDrag)
+                        val shift = dx.coerceIn(0f, maxDrag)
+                        bubble.translationX = shift
+                        replyIcon.alpha =
+                            (shift / trigger).coerceIn(0f, 1f)
+                        if (dx >= trigger && !buzzed) {
+                            buzzed = true
+                            row.performHapticFeedback(
+                                HapticFeedbackConstants.CLOCK_TICK,
+                            )
+                        }
                         true
                     } else {
                         false
@@ -190,12 +234,16 @@ class ChatActivity : AppCompatActivity(), RelayClient.RoomListener {
                     val wasDragging = dragging
                     val dx = event.rawX - downX
                     dragging = false
-                    bubble.animate().translationX(0f).setDuration(160).start()
-                    if (wasDragging &&
-                        event.actionMasked == MotionEvent.ACTION_UP &&
-                        dx >= trigger
-                    ) {
-                        setReply(message)
+                    if (wasDragging) {
+                        bubble.animate().translationX(0f)
+                            .setDuration(160).start()
+                        replyIcon.animate().alpha(0f)
+                            .setDuration(160).start()
+                        if (event.actionMasked == MotionEvent.ACTION_UP &&
+                            dx >= trigger
+                        ) {
+                            setReply(message)
+                        }
                     }
                     wasDragging
                 }
@@ -612,8 +660,27 @@ class ChatActivity : AppCompatActivity(), RelayClient.RoomListener {
             alpha = 0.75f
         }
         bubble.addView(time)
+        // Reply arrow revealed as the bubble slides right. The
+        // negative end margin makes it take no layout space; it
+        // sits under the bubble's left edge until the swipe
+        // uncovers it.
+        val replyIcon = TextView(this).apply {
+            text = "↩︎"
+            textSize = 18f
+            gravity = Gravity.CENTER
+            alpha = 0f
+            setTextColor(
+                ContextCompat.getColor(this@ChatActivity, R.color.muted),
+            )
+            layoutParams = LinearLayout.LayoutParams(dp(30), dp(30))
+                .apply {
+                    marginEnd = -dp(30)
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+        }
+        row.addView(replyIcon)
         row.addView(bubble)
-        attachSwipeReply(row, bubble, message)
+        attachSwipeReply(row, bubble, replyIcon, message)
         messageList.addView(row)
     }
 
