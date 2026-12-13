@@ -17,6 +17,15 @@ data class Participant(
     val color: Int,
 )
 
+/** Quoted message of a swipe-reply. Wake rule mirrors @tags: a reply
+ * wakes only the quoted author (plus anyone @tagged). */
+data class ReplyTo(
+    val id: Long,
+    val authorId: String,
+    val authorName: String,
+    val snippet: String,
+)
+
 data class ChatMessage(
     val id: Long,
     val authorId: String,
@@ -25,6 +34,7 @@ data class ChatMessage(
     val color: Int,
     val text: String,
     val ts: Long,
+    val replyTo: ReplyTo? = null,
 )
 
 fun parseParticipant(o: JSONObject): Participant = Participant(
@@ -34,6 +44,18 @@ fun parseParticipant(o: JSONObject): Participant = Participant(
     color = o.optInt("color", colorForName(o.optString("name", "?"))),
 )
 
+fun parseReplyTo(o: JSONObject?): ReplyTo? {
+    if (o == null) return null
+    val id = o.optLong("id")
+    if (id <= 0L) return null
+    return ReplyTo(
+        id = id,
+        authorId = o.optString("authorId"),
+        authorName = o.optString("authorName", "?"),
+        snippet = o.optString("snippet"),
+    )
+}
+
 fun parseMessage(o: JSONObject): ChatMessage = ChatMessage(
     id = o.optLong("id"),
     authorId = o.optString("authorId"),
@@ -42,6 +64,7 @@ fun parseMessage(o: JSONObject): ChatMessage = ChatMessage(
     color = o.optInt("color", colorForName(o.optString("authorName", "?"))),
     text = o.optString("text"),
     ts = o.optLong("ts"),
+    replyTo = parseReplyTo(o.optJSONObject("replyTo")),
 )
 
 /** HTTP + WebSocket client for the muse-chat relay. Callbacks on OkHttp threads. */
@@ -210,8 +233,20 @@ object RelayClient {
     }
 
     class RoomSocket internal constructor(private val ws: WebSocket) {
-        fun send(text: String): Boolean =
-            ws.send(JSONObject().put("type", "message").put("text", text).toString())
+        fun send(text: String, replyTo: ReplyTo? = null): Boolean {
+            val payload = JSONObject().put("type", "message").put("text", text)
+            if (replyTo != null) {
+                payload.put(
+                    "replyTo",
+                    JSONObject()
+                        .put("id", replyTo.id)
+                        .put("authorId", replyTo.authorId)
+                        .put("authorName", replyTo.authorName)
+                        .put("snippet", replyTo.snippet),
+                )
+            }
+            return ws.send(payload.toString())
+        }
 
         fun close() {
             ws.close(1000, "bye")
