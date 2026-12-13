@@ -22,7 +22,8 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Home: identity card + room list. Rooms are invite-only; creating a room
+ * Home: room list only. Local identity data is kept internally
+ * for the name/color used when creating or joining a room. Rooms are invite-only; creating a room
  * makes this device its admin (can mint participant tokens for humans and
  * agents), joining needs a room ID + participant token from the admin.
  */
@@ -48,9 +49,6 @@ class MainActivity : AppCompatActivity() {
         findViewById<View>(R.id.themeToggle).setOnClickListener {
             ThemeStore.toggle(this)
         }
-        findViewById<View>(R.id.identityCard).setOnClickListener {
-            showIdentitySheet()
-        }
         refresh()
     }
 
@@ -68,14 +66,6 @@ class MainActivity : AppCompatActivity() {
         findViewById<ImageView>(R.id.themeIcon)
             .setImageResource(if (night) R.drawable.ic_sun else R.drawable.ic_moon)
         findViewById<TextView>(R.id.themeLabel).text = if (night) "Light" else "Dark"
-
-        val name = Identity.name(this)
-        val avatar = findViewById<TextView>(R.id.identityAvatar)
-        avatar.text = name.firstOrNull()?.uppercase() ?: "?"
-        avatar.backgroundTintList = ColorStateList.valueOf(Identity.color(this))
-        findViewById<TextView>(R.id.identityName).text = name
-        findViewById<TextView>(R.id.identityMeta).text =
-            "tap buat ganti nama / warna"
 
         roomListView.removeAllViews()
         for (room in rooms) roomListView.addView(buildRoomCard(room))
@@ -265,36 +255,6 @@ class MainActivity : AppCompatActivity() {
                     onErr = { msg -> runOnUiThread { toast("Gagal gabung: $msg") } },
                 )
             }
-        }
-    }
-
-    private fun showIdentitySheet() {
-        val colors = PALETTE.toList()
-        var picked = Identity.color(this)
-        showFormSheet(
-            title = "Identitas kamu",
-            desc = "Nama + warna avatar yang kelihatan di room. " +
-                "Tap tombol warna buat ganti warna.",
-            label1 = "NAMA",
-            hint1 = "nama kamu",
-            label2 = null,
-            hint2 = null,
-            button = "Simpan",
-            alt = "Ganti warna avatar",
-            initial1 = Identity.name(this),
-            onAlt = {
-                val idx = colors.indexOf(picked)
-                picked = colors[(idx + 1) % colors.size]
-                toast("Warna avatar diganti")
-            },
-        ) { name, _, dialog ->
-            if (name.isBlank()) {
-                toast("Nama ga boleh kosong")
-                return@showFormSheet
-            }
-            Identity.save(this, name, picked)
-            dialog.dismiss()
-            refresh()
         }
     }
 
