@@ -193,9 +193,19 @@
             android:layout_height="wrap_content"
             android:gravity="center_vertical"
             android:orientation="horizontal"
-            android:paddingStart="16dp"
+            android:paddingStart="10dp"
             android:paddingTop="12dp"
             android:paddingEnd="12dp">
+
+            <ImageButton
+                android:id="@+id/attachButton"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
+                android:layout_marginEnd="6dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="Lampirkan dokumen .md"
+                android:src="@drawable/ic_attach"
+                android:tint="@color/muted" />
 
             <EditText
                 android:id="@+id/messageInput"
