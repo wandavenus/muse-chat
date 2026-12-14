@@ -13,6 +13,13 @@
 //   GET  /rooms/:id/messages?since=<id>  participant|admin -> {messages}
 //   POST /rooms/:id/messages             participant {text, replyTo?}
 //                                        -> {message}
+//   POST /rooms/:id/documents            participant
+//        {name, content, text?, replyTo?} -> {message}  (.md only,
+//        content max 2 MB; message carries doc {docId, name, size}
+//        plus caption text, or a fallback text naming the document
+//        so old clients still show something sensible)
+//   GET  /rooms/:id/documents/:docId     participant|admin
+//                                        -> {docId, name, size, content}
 //   GET  /rooms/:id/ws?token=<token>     WebSocket upgrade
 //
 // WebSocket protocol (JSON text frames):
@@ -33,6 +40,9 @@ const MAX_TEXT = 4000;
 const MAX_HISTORY = 500;
 const HELLO_HISTORY = 100;
 const MAX_SNIPPET = 200;
+const MAX_DOC_BYTES = 2 * 1024 * 1024;
+const DOC_CHUNK_CHARS = 256 * 1024;
+const DOC_NAME_RE = /\.(md|markdown)$/i;
 
 function json(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -75,6 +85,11 @@ function bearerToken(request) {
 function cleanName(value, fallback) {
   const name = String(value ?? "").trim().slice(0, 40);
   return name || fallback;
+}
+
+function cleanDocName(value) {
+  const base = String(value ?? "").split(/[\\/]/).pop().trim().slice(0, 120);
+  return DOC_NAME_RE.test(base) ? base : null;
 }
 
 export class ChatRoom {
@@ -160,8 +175,9 @@ export class ChatRoom {
     };
   }
 
-  async addMessage(participant, rawText, rawReplyTo) {
-    const text = String(rawText ?? "").trim().slice(0, MAX_TEXT);
+  async addMessage(participant, rawText, rawReplyTo, doc = null) {
+    let text = String(rawText ?? "").trim().slice(0, MAX_TEXT);
+    if (!text && doc) text = `\u{1F4C4} ${doc.name}`;
     if (!text) return null;
     const meta = await this.meta();
     const seq = ((await this.storage.get("seq")) || 0) + 1;
@@ -178,13 +194,59 @@ export class ChatRoom {
     };
     const replyTo = this.cleanReplyTo(rawReplyTo, history);
     if (replyTo) message.replyTo = replyTo;
+    if (doc) message.doc = doc;
     history.push(message);
-    await this.storage.put({
-      seq,
-      messages: history.slice(-MAX_HISTORY),
-    });
+    const kept = history.slice(-MAX_HISTORY);
+    await this.storage.put({ seq, messages: kept });
+    // Documents of messages that fell out of history go with them.
+    const dropped = history.slice(0, history.length - kept.length);
+    for (const m of dropped) {
+      if (m.doc?.docId) await this.deleteDoc(m.doc.docId);
+    }
     this.broadcast({ type: "message", message });
     return message;
+  }
+
+  // Document bodies are chunked: a single DO storage value caps
+  // out below the 2 MB document limit once JSON overhead lands.
+  async storeDoc(docId, name, content, authorId) {
+    const chunks = Math.max(1, Math.ceil(content.length / DOC_CHUNK_CHARS));
+    const entries = {
+      [`doc:${docId}`]: {
+        name,
+        size: new TextEncoder().encode(content).length,
+        chunks,
+        authorId,
+        ts: Date.now(),
+      },
+    };
+    for (let i = 0; i < chunks; i++) {
+      entries[`doc:${docId}:${i}`] = content.slice(
+        i * DOC_CHUNK_CHARS, (i + 1) * DOC_CHUNK_CHARS,
+      );
+    }
+    await this.storage.put(entries);
+    return entries[`doc:${docId}`];
+  }
+
+  async loadDoc(docId) {
+    const meta = await this.storage.get(`doc:${docId}`);
+    if (!meta) return null;
+    const keys = Array.from(
+      { length: meta.chunks }, (_, i) => `doc:${docId}:${i}`,
+    );
+    const parts = await this.storage.get(keys);
+    let content = "";
+    for (const key of keys) content += parts.get(key) ?? "";
+    return { ...meta, content };
+  }
+
+  async deleteDoc(docId) {
+    const meta = await this.storage.get(`doc:${docId}`);
+    if (!meta) return;
+    const keys = [`doc:${docId}`];
+    for (let i = 0; i < meta.chunks; i++) keys.push(`doc:${docId}:${i}`);
+    await this.storage.delete(keys);
   }
 
   async fetch(request) {
@@ -274,6 +336,37 @@ export class ChatRoom {
       return json({ message });
     }
 
+    if (request.method === "POST" && action === "documents") {
+      if (!auth.participant) return err("participant token required", 403);
+      const body = await request.json().catch(() => ({}));
+      const name = cleanDocName(body.name);
+      if (!name) return err("only .md / .markdown documents", 400);
+      const content = typeof body.content === "string" ? body.content : "";
+      if (!content) return err("empty document", 400);
+      const size = new TextEncoder().encode(content).length;
+      if (size > MAX_DOC_BYTES) return err("document too large (max 2 MB)", 413);
+      const docId = randomToken().slice(0, 16);
+      await this.storeDoc(docId, name, content, auth.participant.id);
+      const message = await this.addMessage(
+        auth.participant, body.text, body.replyTo,
+        { docId, name, size },
+      );
+      if (!message) {
+        await this.deleteDoc(docId);
+        return err("empty text", 400);
+      }
+      return json({ message });
+    }
+
+    if (request.method === "GET" && action === "documents" && parts[3]) {
+      const doc = await this.loadDoc(parts[3]);
+      if (!doc) return err("document not found", 404);
+      return json({
+        docId: parts[3], name: doc.name, size: doc.size,
+        content: doc.content,
+      });
+    }
+
     if (request.method === "GET" && action === "ws") {
       if (request.headers.get("upgrade") !== "websocket") {
         return err("websocket upgrade required", 426);
@@ -344,7 +437,7 @@ export default {
     const parts = url.pathname.split("/").filter(Boolean);
 
     if (url.pathname === "/health") {
-      return json({ ok: true, service: "muse-chat-relay", version: 2 });
+      return json({ ok: true, service: "muse-chat-relay", version: 3 });
     }
 
     if (request.method === "POST" && url.pathname === "/rooms") {
