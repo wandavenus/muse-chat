@@ -1,6 +1,8 @@
 package com.musechat.app
 
 import android.content.res.ColorStateList
+import android.net.Uri
+import android.provider.OpenableColumns
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
@@ -25,6 +27,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.content.res.ResourcesCompat
@@ -62,6 +65,13 @@ class ChatActivity : AppCompatActivity(), RelayClient.RoomListener {
     private val shownIds = mutableSetOf<Long>()
     private var destroyed = false
     private var mentionPopup: PopupWindow? = null
+
+    // SAF picker for .md documents; extension re-validated after
+    // picking because .md MIME types are inconsistent across
+    // file managers.
+    private val pickDocument = registerForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri -> if (uri != null) sendDocument(uri) }
     private var reconnectDelayMs = 1_000L
     private val handler = Handler(Looper.getMainLooper())
 
@@ -103,6 +113,14 @@ class ChatActivity : AppCompatActivity(), RelayClient.RoomListener {
         findViewById<View>(R.id.roomPill).setOnClickListener { showParticipants() }
         findViewById<View>(R.id.menuButton).setOnClickListener { showParticipants() }
         findViewById<MaterialButton>(R.id.sendButton).setOnClickListener { send() }
+        findViewById<View>(R.id.attachButton).setOnClickListener {
+            pickDocument.launch(
+                arrayOf(
+                    "text/markdown", "text/x-markdown", "text/plain",
+                    "application/octet-stream",
+                ),
+            )
+        }
         input.hint = "Tulis pesan… (@ buat tag)"
         setupMentionAutocomplete()
         connect()
@@ -133,6 +151,113 @@ class ChatActivity : AppCompatActivity(), RelayClient.RoomListener {
         } else {
             toast("Belum tersambung, coba lagi bentar")
         }
+    }
+
+    // -- Documents (.md) --
+    // Attach button picks a file via SAF; the current input text
+    // rides along as caption (tags in it wake per the usual rule),
+    // and an active swipe-reply quotes as usual.
+
+    private fun sendDocument(uri: Uri) {
+        var name = "dokumen.md"
+        var size = -1L
+        contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (nameIdx >= 0) name = cursor.getString(nameIdx) ?: name
+                if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                    size = cursor.getLong(sizeIdx)
+                }
+            }
+        }
+        if (!name.lowercase().let { it.endsWith(".md") || it.endsWith(".markdown") }) {
+            toast("Cuma dokumen .md / .markdown ya")
+            return
+        }
+        if (size > 2L * 1024 * 1024) {
+            toast("Dokumen kegedean, maks 2 MB")
+            return
+        }
+        val caption = input.text.toString().trim()
+        val reply = replyTarget
+        toast("Mengirim $name…")
+        Thread {
+            val bytes = try {
+                contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            } catch (_: Exception) {
+                null
+            }
+            runOnUiThread {
+                when {
+                    bytes == null -> toast("File ga kebaca")
+                    bytes.size > 2 * 1024 * 1024 ->
+                        toast("Dokumen kegedean, maks 2 MB")
+                    bytes.isEmpty() -> toast("Dokumennya kosong")
+                    else -> RelayClient.uploadDocument(
+                        room, name, String(bytes, Charsets.UTF_8),
+                        caption, reply,
+                        onOk = {
+                            runOnUiThread {
+                                mentionPopup?.dismiss()
+                                if (input.text.toString().trim() == caption) {
+                                    input.text.clear()
+                                }
+                                clearReply()
+                            }
+                        },
+                        onErr = { msg ->
+                            runOnUiThread { toast("Gagal kirim dokumen: $msg") }
+                        },
+                    )
+                }
+            }
+        }.start()
+    }
+
+    private fun openDocument(doc: DocMeta) {
+        toast("Membuka ${doc.name}…")
+        RelayClient.downloadDocument(
+            room, doc.docId,
+            onOk = { name, content ->
+                runOnUiThread { showDocument(name, content) }
+            },
+            onErr = { msg ->
+                runOnUiThread { toast("Gagal buka dokumen: $msg") }
+            },
+        )
+    }
+
+    private fun showDocument(name: String, content: String) {
+        val scroll = ScrollView(this)
+        val body = TextView(this).apply {
+            text = Markdown.render(
+                content,
+                ContextCompat.getColor(this@ChatActivity, R.color.chip),
+                ContextCompat.getColor(this@ChatActivity, R.color.muted),
+            )
+            textSize = 15f
+            setLineSpacing(0f, 1.25f)
+            setTextColor(
+                ContextCompat.getColor(this@ChatActivity, R.color.ink),
+            )
+            setTextIsSelectable(true)
+            setPadding(dp(20), dp(16), dp(20), dp(20))
+            ResourcesCompat.getFont(this@ChatActivity, R.font.libre_franklin)
+                ?.let { typeface = it }
+        }
+        scroll.addView(body)
+        AlertDialog.Builder(this)
+            .setTitle(name)
+            .setView(scroll)
+            .setPositiveButton("Tutup", null)
+            .show()
+    }
+
+    private fun formatSize(bytes: Long): String = when {
+        bytes < 1024 -> "$bytes B"
+        bytes < 1024 * 1024 -> "${bytes / 1024} KB"
+        else -> String.format(Locale("id", "ID"), "%.1f MB", bytes / 1048576.0)
     }
 
     // -- Swipe-reply --
@@ -635,21 +760,89 @@ class ChatActivity : AppCompatActivity(), RelayClient.RoomListener {
             quote.addView(quoteTexts)
             bubble.addView(quote)
         }
-        val body = TextView(this).apply {
-            text = highlighted(message.text, mine)
-            textSize = 15f
-            setLineSpacing(0f, 1.2f)
-            maxWidth = maxBubbleWidth
-            setTextColor(
-                ContextCompat.getColor(
+        val doc = message.doc
+        if (doc != null) {
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = ContextCompat.getDrawable(
                     this@ChatActivity,
-                    if (mine) R.color.bubble_mine_ink else R.color.ink,
-                ),
-            )
-            ResourcesCompat.getFont(this@ChatActivity, R.font.libre_franklin)
-                ?.let { typeface = it }
+                    if (mine) R.drawable.quote_bg_mine
+                    else R.drawable.quote_bg,
+                )
+                setPadding(dp(10), dp(8), dp(12), dp(8))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                )
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { openDocument(doc) }
+            }
+            card.addView(TextView(this).apply {
+                text = "\uD83D\uDCC4"
+                textSize = 22f
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { marginEnd = dp(10) }
+            })
+            val docTexts = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            docTexts.addView(TextView(this).apply {
+                text = doc.name
+                textSize = 14f
+                maxWidth = maxBubbleWidth - dp(70)
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(
+                    ContextCompat.getColor(
+                        this@ChatActivity,
+                        if (mine) R.color.bubble_mine_ink else R.color.ink,
+                    ),
+                )
+            })
+            docTexts.addView(TextView(this).apply {
+                text = "${formatSize(doc.size)} · ketuk buat baca"
+                textSize = 11f
+                setTextColor(
+                    ContextCompat.getColor(
+                        this@ChatActivity,
+                        if (mine) R.color.bubble_mine_muted else R.color.muted,
+                    ),
+                )
+            })
+            card.addView(docTexts)
+            bubble.addView(card)
         }
-        bubble.addView(body)
+        // Caption; skip the relay fallback text ("📄 name") that
+        // old clients see when there is no caption.
+        val caption = if (doc != null &&
+            message.text == "\uD83D\uDCC4 ${doc.name}"
+        ) "" else message.text
+        if (caption.isNotEmpty()) {
+            val body = TextView(this).apply {
+                text = highlighted(caption, mine)
+                textSize = 15f
+                setLineSpacing(0f, 1.2f)
+                maxWidth = maxBubbleWidth
+                if (doc != null) {
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    ).apply { topMargin = dp(6) }
+                }
+                setTextColor(
+                    ContextCompat.getColor(
+                        this@ChatActivity,
+                        if (mine) R.color.bubble_mine_ink else R.color.ink,
+                    ),
+                )
+                ResourcesCompat.getFont(this@ChatActivity, R.font.libre_franklin)
+                    ?.let { typeface = it }
+            }
+            bubble.addView(body)
+        }
         val time = TextView(this).apply {
             text = SimpleDateFormat("HH:mm", Locale("id", "ID"))
                 .format(Date(message.ts))
