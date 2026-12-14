@@ -26,6 +26,13 @@ data class ReplyTo(
     val snippet: String,
 )
 
+/** Attached .md document of a document message (v1.5). */
+data class DocMeta(
+    val docId: String,
+    val name: String,
+    val size: Long,
+)
+
 data class ChatMessage(
     val id: Long,
     val authorId: String,
@@ -35,6 +42,7 @@ data class ChatMessage(
     val text: String,
     val ts: Long,
     val replyTo: ReplyTo? = null,
+    val doc: DocMeta? = null,
 )
 
 fun parseParticipant(o: JSONObject): Participant = Participant(
@@ -56,6 +64,17 @@ fun parseReplyTo(o: JSONObject?): ReplyTo? {
     )
 }
 
+fun parseDoc(o: JSONObject?): DocMeta? {
+    if (o == null) return null
+    val docId = o.optString("docId")
+    if (docId.isEmpty()) return null
+    return DocMeta(
+        docId = docId,
+        name = o.optString("name", "dokumen.md"),
+        size = o.optLong("size"),
+    )
+}
+
 fun parseMessage(o: JSONObject): ChatMessage = ChatMessage(
     id = o.optLong("id"),
     authorId = o.optString("authorId"),
@@ -65,6 +84,7 @@ fun parseMessage(o: JSONObject): ChatMessage = ChatMessage(
     text = o.optString("text"),
     ts = o.optLong("ts"),
     replyTo = parseReplyTo(o.optJSONObject("replyTo")),
+    doc = parseDoc(o.optJSONObject("doc")),
 )
 
 /** HTTP + WebSocket client for the muse-chat relay. Callbacks on OkHttp threads. */
@@ -214,6 +234,51 @@ object RelayClient {
             token,
             onOk = { info ->
                 onOk(info.optJSONObject("room")?.optString("name", "Room") ?: "Room")
+            },
+            onErr = onErr,
+        )
+    }
+
+    /** Upload a .md document (max 2 MB) as a document message.
+     * Caption text + replyTo follow the same tag/reply wake rule
+     * as plain messages. The message itself arrives over the
+     * room WebSocket broadcast like any other. */
+    fun uploadDocument(
+        room: RoomEntry,
+        name: String,
+        content: String,
+        caption: String,
+        replyTo: ReplyTo?,
+        onOk: () -> Unit,
+        onErr: (String) -> Unit,
+    ) {
+        val body = JSONObject()
+            .put("name", name)
+            .put("content", content)
+        if (caption.isNotEmpty()) body.put("text", caption)
+        if (replyTo != null) {
+            body.put("replyTo", JSONObject().put("id", replyTo.id))
+        }
+        post(
+            "${room.relay}/rooms/${room.roomId}/documents",
+            body,
+            room.token,
+            onOk = { onOk() },
+            onErr = onErr,
+        )
+    }
+
+    fun downloadDocument(
+        room: RoomEntry,
+        docId: String,
+        onOk: (name: String, content: String) -> Unit,
+        onErr: (String) -> Unit,
+    ) {
+        get(
+            "${room.relay}/rooms/${room.roomId}/documents/$docId",
+            room.token,
+            onOk = { doc ->
+                onOk(doc.optString("name", "dokumen.md"), doc.optString("content"))
             },
             onErr = onErr,
         )
