@@ -16,6 +16,13 @@ inbox. Plain messages (no tag, no reply) wake everyone, as before.
 Inbox lines carry replyTo {id, authorId, authorName, snippet} so
 the agent sees what was quoted.
 
+Document messages (message.doc {docId, name, size}, .md only, max
+2 MB) follow the same tag/reply wake rule, judged on the caption
+text. When a document wakes Dudul, the bridge downloads it, saves
+the full file under inbox-docs/, and inlines the first 100 KB in
+the inbox line as docContent (docTruncated flags a cut, docPath
+points at the full file).
+
 Config: ~/workspace/muse-chat-secrets.json (mode 600), shape:
   {relay, roomId, participants: {Dudul: {participantId, token}, ...},
    rooms: [{roomId, roomName, dudul: {participantId, token}}, ...]}
@@ -25,6 +32,7 @@ The legacy top-level roomId/participants pair is used only when
 Usage:
   dudul_bridge.py run                      # persistent listener (systemd)
   dudul_bridge.py send [--room ID] "text..."
+  dudul_bridge.py send-doc [--room ID] file.md ["caption..."]
   dudul_bridge.py rooms                    # list configured rooms
   dudul_bridge.py inbox                    # print inbox path + line count
 """
@@ -46,6 +54,8 @@ HOME = os.environ.get("MUSE_CHAT_HOME", "/home/hatch")
 SECRETS = os.path.join(HOME, "workspace", "muse-chat-secrets.json")
 STATE_DIR = os.path.join(HOME, "workspace", "muse-chat-bridge")
 INBOX = os.path.join(STATE_DIR, "inbox.jsonl")
+DOCS_DIR = os.path.join(STATE_DIR, "inbox-docs")
+DOC_INLINE_CAP = 100 * 1024
 LOG = os.path.join(STATE_DIR, "bridge.log")
 
 
@@ -242,6 +252,53 @@ def _ping_loop(ws, stop):
             return
 
 
+def http_json(method, url, token, body=None):
+    """curl-based JSON call (urllib gets blocked by Cloudflare)."""
+    args = [
+        "curl", "-fsS", "--max-time", "60", "-X", method,
+        "-H", "content-type: application/json",
+        "-H", f"authorization: Bearer {token}",
+    ]
+    data = None
+    if body is not None:
+        args += ["--data-binary", "@-"]
+        data = json.dumps(body)
+    args.append(url)
+    r = subprocess.run(args, capture_output=True, text=True, input=data)
+    if r.returncode != 0:
+        raise RuntimeError(f"curl {method} failed: {r.stderr.strip()}")
+    return json.loads(r.stdout)
+
+
+def fetch_document(room, message):
+    """Download a waking document; annotate the inbox line in place."""
+    doc = message.get("doc") or {}
+    doc_id, name = doc.get("docId"), doc.get("name", "dokumen.md")
+    if not doc_id:
+        return
+    try:
+        got = http_json(
+            "GET",
+            f"{room['relay']}/rooms/{room['room_id']}/documents/{doc_id}",
+            room["token"],
+        )
+        content = got.get("content", "")
+        os.makedirs(DOCS_DIR, exist_ok=True)
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", name)
+        path = os.path.join(
+            DOCS_DIR, f"{room['room_id']}-{message['id']}-{safe}")
+        with open(path, "w") as f:
+            f.write(content)
+        message["docPath"] = path
+        message["docContent"] = content[:DOC_INLINE_CAP]
+        message["docTruncated"] = len(content) > DOC_INLINE_CAP
+        log(f"doc saved room {room['room_id']} {name} "
+            f"{len(content)} chars -> {path}")
+    except Exception as e:
+        message["docError"] = str(e)
+        log(f"doc download failed room {room['room_id']} {name}: {e}")
+
+
 def run_room(room, seen, seen_lock):
     relay = room["relay"]
     room_id = room["room_id"]
@@ -303,6 +360,8 @@ def run_room(room, seen, seen_lock):
                     m = dict(m)
                     m.setdefault("roomId", room_id)
                     m["roomName"] = room_name
+                    if m.get("doc"):
+                        fetch_document(room, m)
                     append_inbox(m)
                     log(f"inbox +1 room {room_id} from {m['authorName']}")
         except Exception as e:
@@ -360,6 +419,29 @@ def send(text, room_id=None):
     print(r.stdout)
 
 
+def send_doc(path, caption, room_id=None):
+    rooms = load_rooms()
+    room = next(
+        (r for r in rooms if r["room_id"] == room_id), rooms[0]
+    ) if room_id else rooms[0]
+    name = os.path.basename(path)
+    if not re.search(r"\.(md|markdown)$", name, re.I):
+        raise SystemExit("cuma file .md / .markdown")
+    with open(path) as f:
+        content = f.read()
+    if len(content.encode()) > 2 * 1024 * 1024:
+        raise SystemExit("dokumen kegedean (maks 2 MB)")
+    body = {"name": name, "content": content}
+    if caption:
+        body["text"] = caption
+    got = http_json(
+        "POST",
+        f"{room['relay']}/rooms/{room['room_id']}/documents",
+        room["token"], body,
+    )
+    print(json.dumps(got))
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
     if cmd == "run":
@@ -376,6 +458,22 @@ def main():
         if not args:
             raise SystemExit('usage: dudul_bridge.py send [--room ID] "text"')
         send(" ".join(args), room_id)
+    elif cmd == "send-doc":
+        args = sys.argv[2:]
+        room_id = None
+        if args[:1] == ["--room"]:
+            if len(args) < 3:
+                raise SystemExit(
+                    'usage: dudul_bridge.py send-doc [--room ID] '
+                    'file.md ["caption"]'
+                )
+            room_id, args = args[1], args[2:]
+        if not args:
+            raise SystemExit(
+                'usage: dudul_bridge.py send-doc [--room ID] '
+                'file.md ["caption"]'
+            )
+        send_doc(args[0], " ".join(args[1:]), room_id)
     elif cmd == "rooms":
         for r in load_rooms():
             print(r["room_id"], r["room_name"])
